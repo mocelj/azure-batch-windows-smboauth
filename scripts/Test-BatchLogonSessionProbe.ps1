@@ -37,7 +37,7 @@
     ./scripts/Test-BatchLogonSessionProbe.ps1 -LocalLuidCheckOnly
 
 .EXAMPLE
-    powershell.exe -ExecutionPolicy Bypass -File "%AZ_BATCH_NODE_SHARED_DIR%\azfilessmbmi\Test-BatchLogonSessionProbe.ps1" `
+    & "$env:AZ_BATCH_NODE_STARTUP_DIR\wd\azfilessmbmi\Test-BatchLogonSessionProbe.ps1" `
         -StorageAccountName 'batchsmbfil01234567' `
         -ShareName 'hpcshare' `
         -ClientId '00000000-0000-0000-0000-000000000000'
@@ -64,8 +64,9 @@ param(
     [Parameter()]
     [switch]$LocalLuidCheckOnly,
 
-    [Parameter(DontShow = $true)]
-    [switch]$ChildLuidEmitOnly
+    [Parameter()]
+    [Alias('ChildLuidEmitOnly')]
+    [switch]$LuidOnly
 )
 
 Set-StrictMode -Version Latest
@@ -173,14 +174,14 @@ $identityName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $isElevated = [BatchSmbDiagnostics.TokenProbe]::IsCurrentProcessElevated()
 $logonLuid = [BatchSmbDiagnostics.TokenProbe]::GetCurrentLogonSessionLuidHex()
 
-if ($ChildLuidEmitOnly.IsPresent) {
+if ($LuidOnly.IsPresent) {
     Write-Output $logonLuid
     return
 }
 
 # Verify child processes spawned from this task inherit the exact same Windows logon session LUID
 $psExe = (Get-Process -Id $PID).Path
-$childLuidRaw = & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -ChildLuidEmitOnly
+$childLuidRaw = & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -LuidOnly
 $childJson = ($childLuidRaw | Select-Object -Last 1).ToString().Trim()
 
 $persistentDriveEntries = @()
@@ -211,8 +212,8 @@ if ([string]::IsNullOrWhiteSpace($StorageAccountName)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($ClientDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:AZ_BATCH_NODE_SHARED_DIR)) {
-        $ClientDir = Join-Path $env:AZ_BATCH_NODE_SHARED_DIR 'azfilessmbmi'
+    if (-not [string]::IsNullOrWhiteSpace($env:AZ_BATCH_NODE_STARTUP_DIR)) {
+        $ClientDir = Join-Path $env:AZ_BATCH_NODE_STARTUP_DIR 'wd\azfilessmbmi'
     }
     else {
         $ClientDir = $PSScriptRoot

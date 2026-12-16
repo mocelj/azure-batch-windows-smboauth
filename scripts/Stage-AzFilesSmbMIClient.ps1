@@ -10,7 +10,7 @@
 
     This script saves `AzFilesSmbMIClient` locally, stages both flat `AzFilesSmbMI.dll` (used by
     `AzFilesSmbMIClient.exe`) and `x64\AzFilesSmbMI.dll` (probed by `NativeLibraryLoader` in
-    `Microsoft.Azure.AzFilesSmbMI.dll`), bundles `Connect-BatchSmbShare.ps1`, and uploads all five
+    `Microsoft.Azure.AzFilesSmbMI.dll`), bundles the Batch task and diagnostic scripts, and uploads the
     artifacts to `<BlobPrefix>/*` via `az storage blob upload --auth-mode login`.
 
 .PARAMETER StagingStorageAccountName
@@ -25,6 +25,9 @@
 
 .PARAMETER ModuleVersion
     Version of `AzFilesSmbMIClient` to save from PowerShell Gallery. Defaults to `1.3.0`.
+
+.PARAMETER Repository
+    Registered PowerShell repository containing the pinned package. Use PSGallery or a trusted mirror.
 
 .PARAMETER OutputDirectory
     Optional local directory where the staged layout is written. When omitted, a temporary directory
@@ -54,6 +57,9 @@ param(
     [ValidateNotNullOrEmpty()]
     [string]$ModuleVersion = '1.3.0',
 
+    [ValidateNotNullOrEmpty()]
+    [string]$Repository = 'PSGallery',
+
     [Parameter()]
     [string]$OutputDirectory = '',
 
@@ -68,10 +74,7 @@ if (-not $StageOnly.IsPresent -and [string]::IsNullOrWhiteSpace($StagingStorageA
     throw 'Specify -StagingStorageAccountName for Azure Blob upload, or pass -StageOnly to prepare the local artifact layout only.'
 }
 
-$connectHelperSource = Join-Path $PSScriptRoot 'Connect-BatchSmbShare.ps1'
-if (-not (Test-Path -LiteralPath $connectHelperSource)) {
-    throw "Required helper script not found at '$connectHelperSource'."
-}
+$relativeFiles = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'bootstrap-files.json') | ConvertFrom-Json
 
 $cleanupTempRoot = $false
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -84,40 +87,24 @@ else {
 
 $moduleSaveDir = Join-Path $tempRoot 'psgallery'
 $payloadDir = Join-Path $tempRoot 'payload'
-$x64Dir = Join-Path $payloadDir 'x64'
 
 try {
     New-Item -ItemType Directory -Path $moduleSaveDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $x64Dir -Force | Out-Null
 
-    Write-Host "Saving AzFilesSmbMIClient $ModuleVersion from PowerShell Gallery..."
-    Save-Module -Name 'AzFilesSmbMIClient' -RequiredVersion $ModuleVersion -Path $moduleSaveDir -Force
+    Write-Host "Saving AzFilesSmbMIClient $ModuleVersion from $Repository..."
+    Save-Module -Name 'AzFilesSmbMIClient' -Repository $Repository -RequiredVersion $ModuleVersion -Path $moduleSaveDir -Force -ErrorAction Stop
 
     $binDir = Join-Path $moduleSaveDir "AzFilesSmbMIClient\$ModuleVersion\bin"
     if (-not (Test-Path -LiteralPath $binDir)) {
         throw "Expected module bin directory not found at '$binDir'."
     }
 
-    # Stage flat binaries for AzFilesSmbMIClient.exe + x64\AzFilesSmbMI.dll for in-process .NET/PowerShell callers
-    Copy-Item -LiteralPath (Join-Path $binDir 'AzFilesSmbMIClient.exe') -Destination (Join-Path $payloadDir 'AzFilesSmbMIClient.exe') -Force
-    Copy-Item -LiteralPath (Join-Path $binDir 'AzFilesSmbMI.dll') -Destination (Join-Path $payloadDir 'AzFilesSmbMI.dll') -Force
-    Copy-Item -LiteralPath (Join-Path $binDir 'Microsoft.Azure.AzFilesSmbMI.dll') -Destination (Join-Path $payloadDir 'Microsoft.Azure.AzFilesSmbMI.dll') -Force
-    Copy-Item -LiteralPath (Join-Path $binDir 'AzFilesSmbMI.dll') -Destination (Join-Path $x64Dir 'AzFilesSmbMI.dll') -Force
-    Copy-Item -LiteralPath $connectHelperSource -Destination (Join-Path $payloadDir 'Connect-BatchSmbShare.ps1') -Force
-
-    $relativeFiles = @(
-        'AzFilesSmbMIClient.exe',
-        'AzFilesSmbMI.dll',
-        'Microsoft.Azure.AzFilesSmbMI.dll',
-        'x64/AzFilesSmbMI.dll',
-        'Connect-BatchSmbShare.ps1'
-    )
-
     foreach ($rel in $relativeFiles) {
-        $localPath = Join-Path $payloadDir ($rel -replace '/', '\')
-        if (-not (Test-Path -LiteralPath $localPath)) {
-            throw "Staged artifact verification failed for '$localPath'."
-        }
+        $sourceDir = if ($rel -like '*.ps1') { $PSScriptRoot } else { $binDir }
+        $source = Join-Path $sourceDir ([IO.Path]::GetFileName($rel))
+        $destination = Join-Path $payloadDir $rel
+        New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+        Copy-Item -LiteralPath $source -Destination $destination -Force
     }
 
     $normalizedPrefix = $BlobPrefix.Trim('/')

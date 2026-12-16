@@ -23,8 +23,8 @@ param taskSlotsPerNode = 4
 param targetDedicatedNodes = 0
 
 // Optional: Grant your developer / orchestrator Entra principal ID:
-//   - `Storage Blob Data Contributor` on the staging account (for Stage-AzFilesSmbMIClient.ps1)
-//   - `Storage File Data Privileged Contributor` at the Azure Files account scope (for FileREST --backup-intent)
+//   - `Storage Blob Data Contributor` on the trusted bootstrap container (for Stage-AzFilesSmbMIClient.ps1)
+//   - `Storage File Data Privileged Contributor` on the demo share (for FileREST --backup-intent)
 // Retrieve your signed-in user object ID with: `az ad signed-in-user show --query id -o tsv`
 param clientPrincipalId = ''
 param clientPrincipalType = 'User'
@@ -35,6 +35,8 @@ param clientPrincipalType = 'User'
 //   - TCP 80 to 169.254.169.254/32 (Azure IMDS OAuth token endpoint over link-local HTTP)
 //   - TCP 443 to Storage / Private Endpoints (startTask Blob download + ?restype=service&comp=kerbticket)
 //   - TCP 445 to the Azure Files Private Endpoint IP (SMB3 Kerberos traffic)
+//   - TCP 443 to BatchNodeManagement.<region>, or a Batch nodeManagement Private Endpoint with DNS
+// Subnet, endpoints, private DNS links, and egress routes are prerequisites, not deployed here.
 param storagePublicNetworkAccess = 'Enabled'
 param subnetId = ''
 param disablePublicIpAddresses = false

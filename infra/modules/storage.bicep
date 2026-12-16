@@ -70,9 +70,6 @@ var storageFileDataSmbMiAdminRoleId = subscriptionResourceId(
   'a235d3ee-5935-4cfb-8cc5-a3303ad5995e'
 )
 
-// Assigned at the storage-account scope (not only share scope) because FileREST OAuth with
-// --backup-intent evaluates Microsoft.Storage/storageAccounts/fileServices/readFileBackupSemantics/action
-// and writeFileBackupSemantics/action at fileServices above fileshares/<share>.
 var storageFileDataPrivilegedContributorRoleId = subscriptionResourceId(
   'Microsoft.Authorization/roleDefinitions',
   '69566ab7-960f-475b-8e7c-b3118f30c6bd'
@@ -122,8 +119,8 @@ resource bootstrapContainer 'Microsoft.Storage/storageAccounts/blobServices/cont
 }
 
 resource poolUamiStagingBlobReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(stagingStorage.id, poolUamiPrincipalId, storageBlobDataReaderRoleId)
-  scope: stagingStorage
+  name: guid(bootstrapContainer.id, poolUamiPrincipalId, storageBlobDataReaderRoleId)
+  scope: bootstrapContainer
   properties: {
     roleDefinitionId: storageBlobDataReaderRoleId
     principalId: poolUamiPrincipalId
@@ -132,8 +129,8 @@ resource poolUamiStagingBlobReader 'Microsoft.Authorization/roleAssignments@2022
 }
 
 resource clientStagingBlobContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(clientPrincipalId)) {
-  name: guid(stagingStorage.id, clientPrincipalId, storageBlobDataContributorRoleId)
-  scope: stagingStorage
+  name: guid(bootstrapContainer.id, clientPrincipalId, storageBlobDataContributorRoleId)
+  scope: bootstrapContainer
   properties: {
     roleDefinitionId: storageBlobDataContributorRoleId
     principalId: clientPrincipalId
@@ -197,9 +194,17 @@ resource poolUamiSmbMiAdmin 'Microsoft.Authorization/roleAssignments@2022-04-01'
   }
 }
 
+// FileREST authorizes against "fileshares", not the ARM management resource "shares".
+#disable-next-line BCP081
+resource fileShareDataScope 'Microsoft.Storage/storageAccounts/fileServices/fileshares@2025-01-01' existing = {
+  parent: fileService
+  name: fileShareName
+}
+
 resource clientFileRestBackupRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(clientPrincipalId)) {
-  name: guid(fileStorage.id, clientPrincipalId, storageFileDataPrivilegedContributorRoleId)
-  scope: fileStorage
+  name: guid(fileShareDataScope.id, clientPrincipalId, storageFileDataPrivilegedContributorRoleId)
+  scope: fileShareDataScope
+  dependsOn: [hpcShare]
   properties: {
     roleDefinitionId: storageFileDataPrivilegedContributorRoleId
     principalId: clientPrincipalId

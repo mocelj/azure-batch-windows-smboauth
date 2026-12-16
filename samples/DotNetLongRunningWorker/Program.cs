@@ -74,8 +74,6 @@ namespace DotNetLongRunningWorker
                 cts.Cancel();
             };
 
-            // Acquire initial 24-hour Kerberos ticket in this LUID and start native Win32 threadpool
-            // background renewal for workers that live >24 hours.
             using AzFilesSmbMiSession smbSession = AzFilesSmbMiSession.StartAutoRefresh(
                 fileEndpointUri: fileEndpointUri,
                 clientId: clientId,
@@ -88,7 +86,8 @@ namespace DotNetLongRunningWorker
 
             string workerId = Environment.GetEnvironmentVariable("AZ_BATCH_TASK_ID")
                 ?? $"{Environment.MachineName}-pid{pid}";
-            string heartbeatDirectory = Path.Combine(uncShareRoot, "worker-heartbeats");
+            string jobId = Environment.GetEnvironmentVariable("AZ_BATCH_JOB_ID") ?? "local";
+            string heartbeatDirectory = Path.Combine(uncShareRoot, "worker-heartbeats", jobId);
             Directory.CreateDirectory(heartbeatDirectory);
 
             string heartbeatPath = Path.Combine(heartbeatDirectory, $"{workerId}.txt");
@@ -111,9 +110,9 @@ namespace DotNetLongRunningWorker
 
                 File.WriteAllText(heartbeatPath, heartbeatPayload, Encoding.UTF8);
                 string readBack = File.ReadAllText(heartbeatPath, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(readBack))
+                if (!string.Equals(readBack, heartbeatPayload, StringComparison.Ordinal))
                 {
-                    throw new IOException($"UNC read-back verification returned empty content from '{heartbeatPath}'.");
+                    throw new IOException($"UNC read-back did not match the heartbeat written to '{heartbeatPath}'.");
                 }
 
                 Console.WriteLine($"[{UtcNowIso()}] Heartbeat #{iteration} verified over UNC '{heartbeatPath}'.");
@@ -221,7 +220,7 @@ namespace DotNetLongRunningWorker
             Console.WriteLine("  --share <name>             SMB share name, default 'hpcshare' (or env SMB_SHARE_NAME)");
             Console.WriteLine("  --client-id <guid>         Pool User-Assigned Managed Identity client ID (or env UAMI_CLIENT_ID)");
             Console.WriteLine("  --endpoint-suffix <dns>    Azure Files suffix, default 'file.core.windows.net'");
-            Console.WriteLine("  --client-dir <path>        Staged AzFilesSmbMIClient path, default '%AZ_BATCH_NODE_SHARED_DIR%\\azfilessmbmi'");
+            Console.WriteLine("  --client-dir <path>        Staged client path, default '%AZ_BATCH_NODE_STARTUP_DIR%\\wd\\azfilessmbmi'");
             Console.WriteLine("  --poll-seconds <int>       Heartbeat interval in seconds (default: 30)");
             Console.WriteLine("  --max-iterations <int>     Optional bounded heartbeat count (0 = run until cancelled)");
             Console.WriteLine("  --self-test-luid           Print current process LUID & elevation diagnostics and exit");

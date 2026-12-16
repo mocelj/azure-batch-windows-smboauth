@@ -33,7 +33,7 @@ param bootstrapContainerUrl string
 @description('Blob prefix inside the bootstrap container where Stage-AzFilesSmbMIClient.ps1 uploaded binaries.')
 param bootstrapBlobPrefix string = 'azfilessmbmi'
 
-@description('Optional VNet subnet resource ID for private Batch pools. Ensure outbound NSG rules allow TCP 80 to 169.254.169.254/32 (IMDS), TCP 443 to Azure Storage / Private Endpoints, and TCP 445 to the Azure Files endpoint / Private Endpoint.')
+@description('Optional Batch subnet. Allow IMDS (80), Blob and Files (443), Files (445), and a route to the Batch node-management endpoint (443).')
 param subnetId string = ''
 
 @description('When subnetId is provided, set true to provision the pool without public IP addresses (Simplified Compute Node Communication).')
@@ -42,27 +42,7 @@ param disablePublicIpAddresses bool = false
 @description('Resource tags applied to the Batch account.')
 param tags object = {}
 
-// Stage AzFilesSmbMIClient binaries into %AZ_BATCH_NODE_SHARED_DIR%\azfilessmbmi\ once at node boot.
-// IMPORTANT:
-// 1. Do NOT configure mountConfiguration.azureFileShareConfiguration on the pool: on Windows Batch
-//    nodes, native mounts invoke `cmdkey` + `net use` with a storage account key, which fails with
-//    MountConfigurationError (Unusable node) when allowSharedKeyAccess: false is enforced.
-// 2. Do NOT execute `AzFilesSmbMIClient.exe refresh` synchronously here: without `--expiry`, it waits
-//    int.MaxValue seconds (~68 years) and hangs startTask (waitForSuccess: true) until timeout.
-// 3. Do NOT rely on `AzFilesSmbMIClient.exe set` inside startTask to authenticate later tasks: Azure
-//    Batch creates a fresh Windows logon session (LUID) per task execution, and LSA Kerberos ticket
-//    caches are isolated per LUID. Instead, stage the binaries here and call Connect-BatchSmbShare.ps1
-//    (or AzFilesSmbMI.SmbRefreshCredential in-process) at the start of each task/worker.
-var startTaskPowerShell = join([
-  '$ErrorActionPreference = "Stop"'
-  '$src = Join-Path $env:AZ_BATCH_TASK_WORKING_DIR "${bootstrapBlobPrefix}"'
-  '$dst = Join-Path $env:AZ_BATCH_NODE_SHARED_DIR "azfilessmbmi"'
-  'New-Item -ItemType Directory -Path $dst -Force | Out-Null'
-  'Copy-Item -Path (Join-Path $src "*") -Destination $dst -Recurse -Force'
-  '$required = @("AzFilesSmbMIClient.exe", "AzFilesSmbMI.dll", "Microsoft.Azure.AzFilesSmbMI.dll", "x64\\AzFilesSmbMI.dll", "Connect-BatchSmbShare.ps1")'
-  'foreach ($rel in $required) { $p = Join-Path $dst $rel; if (-not (Test-Path -LiteralPath $p)) { throw "Missing staged SMBOAuth artifact: $p" } }'
-  'Write-Host "Staged AzFilesSmbMIClient artifacts to $dst"'
-], '; ')
+var bootstrapFiles = loadJsonContent('../../scripts/bootstrap-files.json')
 
 resource batchAccount 'Microsoft.Batch/batchAccounts@2024-07-01' = {
   name: batchAccountName
@@ -71,11 +51,8 @@ resource batchAccount 'Microsoft.Batch/batchAccounts@2024-07-01' = {
   properties: {
     poolAllocationMode: 'BatchService'
     publicNetworkAccess: 'Enabled'
-    // Disable legacy Batch account shared-key authentication; allow only Microsoft Entra ID
-    // and per-task authentication tokens.
     allowedAuthenticationModes: [
       'AAD'
-      'TaskAuthenticationToken'
     ]
   }
 }
@@ -92,7 +69,7 @@ resource windowsPool 'Microsoft.Batch/batchAccounts/pools@2024-07-01' = {
   properties: {
     vmSize: vmSize
     taskSlotsPerNode: taskSlotsPerNode
-    targetNodeCommunicationMode: disablePublicIpAddresses ? 'Simplified' : 'Default'
+    targetNodeCommunicationMode: 'Simplified'
     scaleSettings: {
       fixedScale: {
         targetDedicatedNodes: targetDedicatedNodes
@@ -118,24 +95,23 @@ resource windowsPool 'Microsoft.Batch/batchAccounts/pools@2024-07-01' = {
       } : null
     } : null
     startTask: {
-      commandLine: 'cmd.exe /c powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${startTaskPowerShell}"'
+      // Batch downloads every required file before running the probe. Do not copy code into the writable shared directory.
+      commandLine: 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File azfilessmbmi\\Test-BatchLogonSessionProbe.ps1 -LuidOnly'
       userIdentity: {
         autoUser: {
-          scope: 'Pool'
+          scope: 'Task'
           elevationLevel: 'NonAdmin'
         }
       }
       maxTaskRetryCount: 2
       waitForSuccess: true
-      resourceFiles: [
-        {
-          storageContainerUrl: bootstrapContainerUrl
-          blobPrefix: '${bootstrapBlobPrefix}/'
-          identityReference: {
-            resourceId: poolUamiResourceId
-          }
+      resourceFiles: [for file in bootstrapFiles: {
+        httpUrl: '${bootstrapContainerUrl}/${bootstrapBlobPrefix}/${file}'
+        filePath: 'azfilessmbmi/${file}'
+        identityReference: {
+          resourceId: poolUamiResourceId
         }
-      ]
+      }]
     }
   }
 }

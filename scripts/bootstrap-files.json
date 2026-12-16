@@ -1,0 +1,9 @@
+[
+  "AzFilesSmbMIClient.exe",
+  "AzFilesSmbMI.dll",
+  "Microsoft.Azure.AzFilesSmbMI.dll",
+  "x64/AzFilesSmbMI.dll",
+  "Connect-BatchSmbShare.ps1",
+  "Invoke-KeylessSmbTask.ps1",
+  "Test-BatchLogonSessionProbe.ps1"
+]

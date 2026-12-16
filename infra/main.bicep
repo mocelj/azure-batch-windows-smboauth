@@ -71,7 +71,7 @@ param targetDedicatedNodes int = 0
 @maxValue(256)
 param taskSlotsPerNode int = 4
 
-@description('Optional Microsoft Entra object ID of a client/orchestrator principal granted Storage File Data Privileged Contributor at the storage-account scope for FileREST --backup-intent uploads and downloads.')
+@description('Optional Entra object ID for FileREST backup-intent access to the demo share and write access to the trusted bootstrap container.')
 param clientPrincipalId string = ''
 
 @description('Principal type for clientPrincipalId.')
@@ -89,7 +89,7 @@ param clientPrincipalType string = 'User'
 ])
 param storagePublicNetworkAccess string = 'Enabled'
 
-@description('Optional VNet subnet resource ID for the Batch pool. Outbound NSG rules must allow: (1) TCP 80 to 169.254.169.254/32 (Azure IMDS HTTP), (2) TCP 443 to Azure Storage / Private Endpoints, and (3) TCP 445 to the Azure Files endpoint / Private Endpoint.')
+@description('Optional Batch subnet. Supply connectivity to IMDS (80), Blob and Files (443), Files (445), and Batch node management (443).')
 param subnetId string = ''
 
 @description('When subnetId is provided, set true to disable public IP addresses on Batch compute nodes.')
@@ -158,6 +158,8 @@ output stagingStorageAccountName string = stagingStorageAccountName
 
 @description('Name of the Blob container hosting staged AzFilesSmbMIClient binaries.')
 output bootstrapContainerName string = bootstrapContainerName
+
+output bootstrapBlobPrefix string = bootstrapBlobPrefix
 
 @description('Name of the zero-shared-key Azure Files storage account with SMBOAuth enabled.')
 output fileStorageAccountName string = fileStorageAccountName

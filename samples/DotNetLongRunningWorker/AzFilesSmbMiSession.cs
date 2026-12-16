@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 namespace DotNetLongRunningWorker
 {
     /// <summary>
-    /// Hosts <c>Microsoft.Azure.AzFilesSmbMI.dll</c> in-process for long-running (&gt;24h) Azure Batch
+    /// Hosts <c>Microsoft.Azure.AzFilesSmbMI.dll</c> in-process for long-running Azure Batch
     /// Windows workers so a native Win32 threadpool timer (<c>CreateThreadpoolTimer</c>) renews the
     /// Azure Files Kerberos service ticket automatically in the worker's logon session (LUID).
     /// </summary>
@@ -52,7 +52,7 @@ namespace DotNetLongRunningWorker
         /// Unlike <c>AzFilesSmbMIClient.exe refresh</c> (which subsequently calls
         /// <c>SmbWaitForRefreshFailure(uri, int.MaxValue)</c> and blocks for ~68 years), calling
         /// <c>SmbRefreshCredential</c> directly blocks only until the initial Kerberos ticket is
-        /// inserted (~700 ms) and leaves the background Win32 threadpool timer active for this process.
+        /// inserted and leaves the background Win32 threadpool timer active for this process.
         /// </remarks>
         public static AzFilesSmbMiSession StartAutoRefresh(
             string fileEndpointUri,
@@ -151,10 +151,10 @@ namespace DotNetLongRunningWorker
                 return explicitDirectory!;
             }
 
-            string? batchSharedDir = Environment.GetEnvironmentVariable("AZ_BATCH_NODE_SHARED_DIR");
-            if (!string.IsNullOrWhiteSpace(batchSharedDir))
+            string? startupDir = Environment.GetEnvironmentVariable("AZ_BATCH_NODE_STARTUP_DIR");
+            if (!string.IsNullOrWhiteSpace(startupDir))
             {
-                return Path.Combine(batchSharedDir!, "azfilessmbmi");
+                return Path.Combine(startupDir!, "wd", "azfilessmbmi");
             }
 
             return AppDomain.CurrentDomain.BaseDirectory;

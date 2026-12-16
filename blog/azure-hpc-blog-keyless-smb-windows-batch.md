@@ -48,6 +48,7 @@ Unlike user-identity SMB authentication—which requires Active Directory Domain
 4. **Network Connectivity:**
    - Outbound **TCP 80** to link-local `169.254.169.254/32` (Azure IMDS token endpoint).
    - Outbound **TCP 443** to `<storage-account-name>.file.core.windows.net` (HTTPS Kerberos ticket exchange) and `<staging-storage-account-name>.blob.core.windows.net` (Managed Identity `startTask` bootstrap).
+   - Outbound **TCP 443** to the Batch node-management endpoint. With simplified node communication, allow `BatchNodeManagement.<region>` with a usable egress route, or provide a `nodeManagement` private endpoint with DNS.
    - Outbound **TCP 445** to `<storage-account-name>.file.core.windows.net` or its Private Endpoint (SMB3 data plane).
 
 ### End-to-End Zero-Shared-Key Reference Architecture
@@ -65,8 +66,8 @@ flowchart TB
 
     subgraph Batch["Azure Batch Windows Pool (No Pool mountConfiguration)"]
         UAMI["Pool User-Assigned<br/>Managed Identity"]
-        StartTask["startTask (WaitForSuccess)<br/>Stages %AZ_BATCH_NODE_SHARED_DIR%\\azfilessmbmi"]
-        Task1["Task Slot 1 (Logon LUID A)<br/>NonAdmin or Admin"]
+        StartTask["Task-scoped NonAdmin startTask<br/>Client in startup working directory"]
+        Task1["Task Slot 1 (Logon LUID A)<br/>Pool NonAdmin"]
         Task2["Task Slot 2 (Logon LUID B)<br/>Long-Running .NET Worker"]
         IMDS["Azure IMDS<br/>169.254.169.254"]
     end
@@ -90,7 +91,7 @@ Inspecting the open-source [`Azure/AzFilesSmbMIClient`](https://github.com/Azure
    `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com&client_id=<uami-client-id>`
 2. **HTTPS OAuth-to-Kerberos Ticket Exchange:** `AzFilesSmbMI.dll` sends the bearer token over HTTPS (`x-ms-version: 2024-05-04`) to the Azure Files service endpoint:
    `POST https://<storage-account-name>.file.core.windows.net/?restype=service&comp=kerbticket`
-   Azure Files validates the Entra token and RBAC role, then returns a JSON payload containing `sessionKey`, `expirationTime` (**24 hours / `86,400` seconds**), and a Base64-encoded `KRB-CRED` structure (`kerberosServiceTicket`) for SPN `cifs/<storage-account-name>.file.core.windows.net @ FILES.AZURE.STORAGE.MICROSOFT.COM` encrypted with `AES-256-CTS-HMAC-SHA1-96`.
+   Azure Files validates the token and RBAC role, then returns `sessionKey`, `expirationTime`, and a Base64-encoded `kerberosServiceTicket` for `cifs/<storage-account-name>.file.core.windows.net`. The client calculates remaining lifetime from the returned expiration; do not hard-code it.
 3. **Unprivileged LSA Ticket Injection:** `AzFilesSmbMI.dll` connects to the Windows Local Security Authority via **`LsaConnectUntrusted`**—which requires **no** Administrator privileges and **no** `SeTcbPrivilege`—queries the current process token's `TOKEN_STATISTICS.AuthenticationId` (`LUID`), and calls `LsaCallAuthenticationPackage` with `KerbSubmitTicketMessage` to insert the ticket into **that specific Windows logon session (`LUID`)**.
 
 ```mermaid
@@ -107,10 +108,10 @@ sequenceDiagram
     DLL->>IMDS: GET /metadata/identity/oauth2/token (resource=storage.azure.com)
     IMDS-->>DLL: Entra OAuth2 Bearer Token
     DLL->>AF: POST /?restype=service&comp=kerbticket (Bearer Token)
-    AF-->>DLL: JSON kerberosServiceTicket (AES-256) + expirationTime (+24h)
+    AF-->>DLL: JSON kerberosServiceTicket (AES-256) + expirationTime
     DLL->>LSA: LsaConnectUntrusted() + GetTokenInformation(TokenStatistics -> LUID X)
     DLL->>LSA: LsaCallAuthenticationPackage(KerbSubmitTicketMessage, LogonId = LUID X)
-    LSA-->>DLL: STATUS_SUCCESS (~700 ms total)
+    LSA-->>DLL: STATUS_SUCCESS
     Task->>SMB: File I/O on UNC share (hpcshare)
     SMB->>LSA: mrxsmb fetches cached cifs/<account> ticket from LUID X
     SMB-->>Task: Authenticated SMB3 Read/Write (Zero Storage Keys)
@@ -131,20 +132,20 @@ Microsoft Learn documents a single command for acquiring and renewing Managed Id
 AzFilesSmbMIClient.exe refresh --uri "https://<storage-account-name>.file.core.windows.net/" --clientId "<uami-client-id>"
 ```
 
-In `Windows/exe/Program.cs`, `AzFilesSmbMIClient.exe` defines `DefaultRefreshExpiryInSeconds = int.MaxValue` (`2,147,483,647` seconds—roughly **68 years**). After calling `AzFilesSmbMI.SmbRefreshCredential(uri, clientId)`, `Program.Main` immediately calls `WaitForRefreshFailure(uri, int.MaxValue)`, blocking the process until an error occurs or 68 years elapse. Placed inside an Azure Batch `startTask` (`waitForSuccess: true`), node boot hangs until the Batch resize/startTask timeout expires.
+In `Windows/exe/Program.cs`, the default refresh wait is `int.MaxValue` seconds (about 68 years). After acquiring the first ticket, the CLI waits for renewal failure or the end of that interval. A `waitForSuccess` start task that invokes it synchronously prevents the node from scheduling work while it waits. The CLI wait is not the lifetime of a ticket.
 
 **The Fix — Match the Call Pattern to Task Lifetime:**
 
-- **One-shot Batch tasks (<24 hours):** Run `AzFilesSmbMIClient.exe set`:
+- **One-shot Batch tasks that finish before ticket expiry:** Run `AzFilesSmbMIClient.exe set`:
   ```powershell
   AzFilesSmbMIClient.exe set `
     --uri "https://<storage-account-name>.file.core.windows.net/" `
     --clientId "<uami-client-id>"
   ```
-  `set` completes in **~700 ms**, injects a 24-hour Kerberos ticket into the current logon session, and exits `0` immediately.
-- **Long-lived Batch worker processes (>24 hours):** Load `Microsoft.Azure.AzFilesSmbMI.dll` in-process and call `AzFilesSmbMI.SmbRefreshCredential(uri, clientId)` directly **without** blocking on `SmbWaitForRefreshFailure`:
+  `set` inserts the ticket into the current logon session, reports its remaining lifetime, and exits without waiting for renewal.
+- **Workers with unknown duration or runtime approaching expiry:** Load `Microsoft.Azure.AzFilesSmbMI.dll` in-process and call `AzFilesSmbMI.SmbRefreshCredential(uri, clientId)` directly **without** blocking on `SmbWaitForRefreshFailure`:
   ```csharp
-  // Blocks ~700 ms for initial ticket insertion, returns S_OK (0), and leaves a native
+  // Waits for initial ticket insertion, returns S_OK (0), and leaves a native
   // Win32 threadpool timer (CreateThreadpoolTimer) renewing the ticket before expiry.
   int hr = AzFilesSmbMI.SmbRefreshCredential(fileEndpointUri, uamiClientId);
   ```
@@ -154,31 +155,64 @@ In `Windows/exe/Program.cs`, `AzFilesSmbMIClient.exe` defines `DefaultRefreshExp
 
 A natural instinct in Azure Batch is to authenticate once in `startTask` as the `Pool` auto-user (`scope: Pool, elevationLevel: NonAdmin`) and assume all subsequent tasks running as that same `Pool` user will see the SMB credentials.
 
-**They will not.** Even when `startTask`, Task 1, and Task 2 execute under the exact same Windows local user account (`_azbatch` pool auto-user), the Batch Windows Node Agent calls `LogonUser` separately for every task execution:
-
-- `startTask` receives `LUID 0x000000000018a412`
-- `task-1` receives `LUID 0x00000000001c905b`
-- `task-2` receives `LUID 0x00000000001f3310`
-
-Because Windows LSA isolates Kerberos ticket caches strictly by `LUID`, a ticket inserted during `startTask` is invisible to `task-1` and `task-2`.
+**Do not rely on that inheritance.** The same Windows account (SID) can have multiple logon sessions (LUIDs), and each has a separate ticket cache. The demo checks the distinction directly: two pool-scoped NonAdmin tasks must report the same node and SID but different LUIDs. Comparing an Admin task with a NonAdmin task would also change the account and would not establish this result.
 
 **The Fix:**
 1. Remove `mountConfiguration` from the Batch pool definition.
-2. Use `startTask`—backed by Managed Identity `resourceFiles` from a zero-shared-key staging Blob container, eliminating any runtime `PSGallery` or public internet dependency—solely to stage `AzFilesSmbMIClient` into `%AZ_BATCH_NODE_SHARED_DIR%\azfilessmbmi\`.
-3. Have each task invoke `Connect-BatchSmbShare.ps1` (or `SmbRefreshCredential` in-process) at task startup (~700 ms). Every child process (`cmd.exe`, `python.exe`, MPI ranks, solver binaries) spawned by that task inherits the task's primary access token and `LUID`, gaining immediate SMB access with no further authentication calls.
-4. Because `AzFilesSmbMI.dll` uses `LsaConnectUntrusted`, this works identically for **`Pool / NonAdmin`** and **`Pool / Admin`** tasks—contrary to standalone VM docs that instruct you to launch an elevated PowerShell prompt.
+2. Use a task-scoped NonAdmin `startTask` with managed-identity resource files. Batch downloads the client directly into `%AZ_BATCH_NODE_STARTUP_DIR%\wd\azfilessmbmi\` and runs a local LUID probe. Pool NonAdmin tasks have read access to that start-task directory; do not put executable code in the node's task-writable shared directory.
+3. Invoke `Connect-BatchSmbShare.ps1` (or in-process `SmbRefreshCredential`) inside each task. A child process launched under the same token uses that session's ticket; a process launched as another user or on another node needs its own credential.
+4. No local administrator elevation is necessary for the demo. Elevation changes the local Windows account, not the pool managed identity presented to Azure Files. Reserve the optional elevated comparison for a dedicated trusted pool.
+
+#### Launch an existing application without changing its code
+
+The node joins the pool **without mounting the share**. Change the workload task's launch command, not the application: run a wrapper that acquires the ticket and then starts the executable **in that same task**. A separate authentication task, even on the same node, would not give the executable its ticket.
+
+For example, suppose your existing `Solver.exe` accepts `--input` and `--output` file paths. Supply it and the following `Run-Solver.ps1` as task resource files in the task working directory. Set `SMB_STORAGE_ACCOUNT`, `SMB_SHARE_NAME`, and `UAMI_CLIENT_ID` in the task's `environmentSettings`, as in the [demo submitter](../scripts/Invoke-KeylessSmbDemo.ps1). For this example, stage `jobs\run-001\input.json` on the share first.
+
+```powershell
+# Run-Solver.ps1
+$ErrorActionPreference = 'Stop'
+$helper = Join-Path $env:AZ_BATCH_NODE_STARTUP_DIR 'wd\azfilessmbmi\Connect-BatchSmbShare.ps1'
+$share = & $helper -StorageAccountName $env:SMB_STORAGE_ACCOUNT -ShareName $env:SMB_SHARE_NAME -ClientId $env:UAMI_CLIENT_ID
+
+$inputPath = Join-Path $share.UncPath 'jobs\run-001\input.json'
+$outputPath = Join-Path $share.UncPath 'jobs\run-001\output.json'
+& "$PSScriptRoot\Solver.exe" --input $inputPath --output $outputPath
+exit $LASTEXITCODE
+```
+
+Set the Batch task's `commandLine` to:
+
+```text
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Run-Solver.ps1
+```
+
+The helper stops the wrapper on an authentication error; otherwise the solver runs as the task user and its exit code becomes the task's exit code. For a solver that might outlive the initial ticket, add `-RefreshInProcess` to the helper call and keep the wrapper alive until the solver exits. The refresh timer belongs to the wrapper process, not to the child.
 
 ### Pitfall 3: `net use` Without `/persistent:no` Pollutes `HKCU\Network` Across Task Slots
 
-Once `cifs/<storage-account-name>.file.core.windows.net` is in the task's `LUID` ticket cache, **direct UNC paths work immediately**:
+**Why no `S:` drive is needed:** A UNC path names the server and share directly. For example, `\\mystorage.file.core.windows.net\hpcshare\jobs\run-001\input.json` tells Windows to open `jobs\run-001\input.json` on the `hpcshare` share of `mystorage.file.core.windows.net`. On first access (normally the helper's share probe), the Windows SMB client connects over TCP 445 and uses the cached `cifs/mystorage.file.core.windows.net` ticket from the task's logon session. When the solver opens the file, it uses that same session through ordinary Windows file I/O. It needs neither a storage SDK nor a drive mapping.
+
+Persistent drive mappings can leave entries in the shared pool user's registry hive (`HKCU\Network\S`). A later logon session can see an unavailable drive or encounter `System error 85 (The local device name is already in use)`. Prefer UNC paths when the application accepts them.
+
+#### Run an application that requires a drive letter
+
+If the solver expects `S:`, keep its paths and executable unchanged. Use this version of `Run-Solver.ps1` with the same Batch `commandLine` and environment settings shown above:
 
 ```powershell
-Get-Content "\\<storage-account-name>.file.core.windows.net\hpcshare\jobs\input.json"
+# Run-Solver.ps1 (drive-letter variant)
+$ErrorActionPreference = 'Stop'
+$helper = Join-Path $env:AZ_BATCH_NODE_STARTUP_DIR 'wd\azfilessmbmi\Connect-BatchSmbShare.ps1'
+$share = & $helper -StorageAccountName $env:SMB_STORAGE_ACCOUNT `
+    -ShareName $env:SMB_SHARE_NAME -ClientId $env:UAMI_CLIENT_ID -DriveLetter S
+
+& "$PSScriptRoot\Solver.exe" --input 'S:\jobs\run-001\input.json' --output 'S:\jobs\run-001\output.json'
+exit $LASTEXITCODE
 ```
 
-Zero `net use` commands are needed for UNC-capable applications. However, if a legacy Windows executable requires a drive letter (such as `S:\`), running `net use S: \\...` without `/persistent:no` writes a persistent drive entry into the shared pool user's registry hive (`HKCU\Network\S`). On nodes configured with `taskSlotsPerNode > 1`, later `LUID`s inherit `Unavailable` ghost drive letters in `HKCU\Network`, causing sporadic `System error 85 (The local device name is already in use)` failures across concurrent slots.
+The helper first acquires the Kerberos ticket, then maps `S:` to `\\<account>.file.core.windows.net\<share>` with `net use /persistent:no`. The solver sees the mapping because the wrapper launches it in the **same Windows logon session**. If the paths are hard-coded in the solver, launch it with its usual arguments; it still sees `S:`.
 
-**The Fix:** Prefer raw UNC paths (`\\<storage-account-name>.file.core.windows.net\<share>\...`). When a legacy binary strictly requires a drive letter, always pass `/persistent:no` (as `Connect-BatchSmbShare.ps1 -DriveLetter S` enforces).
+Each task that needs the letter creates its own mapping. Mapping `S:` in the pool start task would not make it available in later task sessions. Reserve a letter that is not otherwise needed: the helper removes any existing network mapping for that letter in the current session before mapping the share.
 
 ### Pitfall 4: `Microsoft.Azure.AzFilesSmbMI.dll` P/Invoke Search Paths Require `x64\AzFilesSmbMI.dll`
 
@@ -199,11 +233,13 @@ Notice what `NativeLibraryLoader` **never** probes: flat `<assemblyDir>\AzFilesS
 **The Fix:** Stage `AzFilesSmbMI.dll` **both** flat (for `AzFilesSmbMIClient.exe`) and under `x64\AzFilesSmbMI.dll` (for `.NET` and PowerShell in-process `SmbRefreshCredential` callers):
 
 ```text
-%AZ_BATCH_NODE_SHARED_DIR%\azfilessmbmi\
+%AZ_BATCH_NODE_STARTUP_DIR%\wd\azfilessmbmi\
 ├── AzFilesSmbMIClient.exe
 ├── AzFilesSmbMI.dll
 ├── Microsoft.Azure.AzFilesSmbMI.dll
 ├── Connect-BatchSmbShare.ps1
+├── Invoke-KeylessSmbTask.ps1
+├── Test-BatchLogonSessionProbe.ps1
 └── x64\
     └── AzFilesSmbMI.dll
 ```
@@ -214,11 +250,14 @@ Notice what `NativeLibraryLoader` **never** probes: flat `<assemblyDir>\AzFilesS
 
 Compute nodes use SMB (`TCP 445`) over a VNet or Private Endpoint, but developer laptops, GitHub Actions runners, and control-plane orchestrators typically stage job inputs and retrieve results over HTTPS (`TCP 443`)—where ISP/corporate firewalls often block port 445 and client machines do not have Azure VM IMDS identities.
 
-With `allowSharedKeyAccess: false`, you can perform all client-side Azure Files operations over HTTPS `FileREST` using Microsoft Entra OAuth tokens and **backup intent**:
+With `allowSharedKeyAccess: false`, the demo reads and writes files and directories over HTTPS `FileREST` using Microsoft Entra OAuth tokens and **backup intent**. Create the share itself through the management plane.
 
 ### Azure CLI
 
 ```powershell
+az storage directory create --account-name <storage-account-name> --share-name hpcshare `
+  --name jobs --auth-mode login --backup-intent
+
 az storage directory create `
   --account-name <storage-account-name> `
   --share-name hpcshare `
@@ -249,11 +288,7 @@ var shareClient = new ShareClient(shareUri, new DefaultAzureCredential(), option
 
 ### Crucial RBAC Scope Nuance
 
-Assign the client or orchestrator identity **`Storage File Data Privileged Contributor`** (`69566ab7-960f-475b-8e7c-b3118f30c6bd`) at the **storage-account scope**—not just the individual file-share scope:
-
-- `--backup-intent` (`x-ms-file-request-intent: backup`) requires the data actions `Microsoft.Storage/storageAccounts/fileServices/readFileBackupSemantics/action` and `writeFileBackupSemantics/action`.
-- Azure RBAC evaluates those actions on `Microsoft.Storage/storageAccounts/fileServices/default`, which sits **above** `fileshares/<share-name>` in the ARM resource hierarchy.
-- Assigning `Storage File Data SMB Share Contributor` (which lacks backup-semantics data actions) or scoping the assignment too narrowly can result in `AuthorizationPermissionMismatch` (`403`) on `FileREST` OAuth requests.
+Assign the orchestrator **`Storage File Data Privileged Contributor`** on the **demo share**. Backup intent permits privileged reads and writes regardless of file ACLs, so do not grant it on unrelated shares. The [FileREST authorization guide](https://learn.microsoft.com/azure/storage/files/authorize-oauth-rest) distinguishes the management resource path (`fileServices/default/shares/<name>`) from the RBAC data scope (`fileServices/default/fileshares/<name>`). A plain SMB Share Contributor role lacks the backup-semantics actions. The pool UAMI's SMB MI Admin role is a separate, account-wide grant.
 
 ---
 
@@ -261,20 +296,24 @@ Assign the client or orchestrator identity **`Storage File Data Privileged Contr
 
 | Concern | Production Guidance |
 | --- | --- |
-| **Auth Latency & Ticket Caching** | Initial IMDS + `?comp=kerbticket` + LSA insertion takes **~700 ms** once per task (`LUID`). The resulting `AES-256` Kerberos service ticket stays cached in kernel LSA memory for **24 hours (`86,400`s)** across all file operations and child processes in that task. |
-| **Multi-Slot Concurrency (`taskSlotsPerNode`)** | Safe for high-density Windows nodes (`taskSlotsPerNode = 4..64+`). Each task slot receives an isolated `LUID` ticket cache; use direct UNC paths (`\\<storage-account-name>.file.core.windows.net\hpcshare\...`) to avoid drive-letter collisions. |
-| **Private Endpoints & NSGs** | Disable public network access on both storage accounts, link Private Endpoints to `privatelink.file.core.windows.net` and `privatelink.blob.core.windows.net`, and allow outbound **TCP 80** to `169.254.169.254/32` (IMDS), **TCP 443** to Private Endpoints, and **TCP 445** to the Azure Files Private Endpoint. |
-| **Least-Privilege RBAC** | Pool UAMI gets `Storage Blob Data Reader` on the staging account and `Storage File Data SMB MI Admin` on the Azure Files account; client/orchestrator gets `Storage File Data Privileged Contributor` on the Azure Files account. |
+| **Ticket lifetime** | Use the lifetime reported by `set`. For long-running work, monitor the in-process renewal timer; do not assume future renewals will succeed. |
+| **Multi-slot concurrency** | Different LUIDs isolate ticket caches, not workloads. Tasks can use the same pool identity. Use separate pools, identities, and storage permissions for different trust levels; local administrators can modify the node. [Batch user account guidance](https://learn.microsoft.com/azure/batch/batch-user-accounts). |
+| **Private networking** | Before disabling public storage access, supply Blob and Files private endpoints, private DNS links, and routes for both nodes and the orchestrator. Nodes also need IMDS and [Batch node-management connectivity on TCP 443](https://learn.microsoft.com/azure/batch/simplified-compute-node-communication). The template does not deploy this network. |
+| **RBAC** | Scope bootstrap readers and trusted publishers to the container; scope the client's privileged FileREST access to the demo share. Dedicate the SMB account to workloads trusted with the pool UAMI's admin access. |
 
 ---
 
 ## 6. Try the Reference Implementation
 
+**What was verified live (December 2026).** On one non-domain-joined Windows Server 2022 Gen2 node (`Standard_D4ds_v4`, Sweden Central), both storage accounts had shared keys and public access disabled. A private client with its own managed identity staged the files. Two pool-scoped NonAdmin tasks on the same node each read input and wrote the expected sum (`1010`) over SMB. The client retrieved both outputs over FileREST: the tasks had the same user SID and distinct logon LUIDs. The client could list the demo share but received `403 AuthorizationPermissionMismatch` on an existing sibling share. The two tickets reported 86,400 and 86,399 seconds of remaining validity.
+
+The optional Admin comparison passed separately. The diagnostic probe confirmed that a child process inherited its parent's LUID and read the share without a persistent drive mapping. The .NET Framework 4.8 worker initialized in-process refresh, checked its health, and wrote and read three heartbeats. This short run did **not** observe a renewal at ticket expiry or exercise Server 2019, Server 2025, or the .NET 8 worker on Batch.
+
 All templates, scripts, diagnostics, and `.NET` worker samples discussed in this article are available in the companion repository:
 
-- **[`infra/main.bicep`](../infra/main.bicep) & [`infra/main.bicepparam.example`](../infra/main.bicepparam.example):** Provisions the User-Assigned Managed Identity, zero-shared-key staging Blob account, zero-shared-key Azure Files account (`isSmbOAuthEnabled: true`), least-privilege RBAC assignments, and Windows Server 2022 Gen2 Azure Batch pool (`allowedAuthenticationModes: ['AAD', 'TaskAuthenticationToken']`) with Managed Identity `startTask` staging.
+- **[`infra/main.bicep`](../infra/main.bicep) & [`infra/main.bicepparam.example`](../infra/main.bicepparam.example):** Provision the UAMI, staging and file storage, role assignments, an Entra-only Batch account (`allowedAuthenticationModes: ['AAD']`), and a Windows Server 2022 pool with managed-identity startup downloads.
 - **[`scripts/Stage-AzFilesSmbMIClient.ps1`](../scripts/Stage-AzFilesSmbMIClient.ps1):** Downloads `AzFilesSmbMIClient` `1.3.0`, builds the `x64\AzFilesSmbMI.dll` P/Invoke directory layout, and uploads the bootstrap artifacts via `--auth-mode login`.
 - **[`scripts/Connect-BatchSmbShare.ps1`](../scripts/Connect-BatchSmbShare.ps1):** Drop-in Batch task/worker helper supporting both one-shot `set` and `-RefreshInProcess` (`SmbRefreshCredential`), plus safe `/persistent:no` drive-letter mapping.
-- **[`scripts/Invoke-KeylessSmbDemo.ps1`](../scripts/Invoke-KeylessSmbDemo.ps1):** End-to-end verification script uploading inputs via Entra `FileREST` (`--backup-intent`), running `NonAdmin` and `Admin` Batch tasks over keyless SMB, and downloading outputs locally.
+- **[`scripts/Invoke-KeylessSmbDemo.ps1`](../scripts/Invoke-KeylessSmbDemo.ps1):** Uploads input via FileREST, runs two NonAdmin tasks, and verifies their sums, node, SID and distinct LUIDs. Follow the [quickstart](../README.md#quickstart) for operator permissions, the sibling-share denial check, and cleanup.
 - **[`scripts/Test-BatchLogonSessionProbe.ps1`](../scripts/Test-BatchLogonSessionProbe.ps1):** Win32 `TOKEN_STATISTICS` `LUID` and `klist` diagnostic probe verifying per-task `LUID` isolation, child-process inheritance, and `HKCU\Network` hygiene.
 - **[`samples/DotNetLongRunningWorker/`](../samples/DotNetLongRunningWorker/):** Multi-targeted (`net8.0-windows` and `net48`) C# worker host initializing `AzFilesSmbMI.SmbRefreshCredential` once per process with non-blocking refresh health checks.
