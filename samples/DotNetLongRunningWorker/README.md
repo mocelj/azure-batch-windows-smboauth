@@ -1,4 +1,4 @@
-# DotNetLongRunningWorker (`net8.0-windows` & `net48`)
+# DotNetLongRunningWorker (`net10.0-windows`)
 
 Reference C# host for Windows Azure Batch tasks that may outlive their initial Azure Files SMB ticket. Each worker writes and verifies `worker-heartbeats/<job-id>/<task-id>.txt` over UNC without a storage account key.
 
@@ -15,21 +15,30 @@ Reference C# host for Windows Azure Batch tasks that may outlive their initial A
 dotnet build samples\DotNetLongRunningWorker\DotNetLongRunningWorker.csproj -c Release
 ```
 
-Build on Windows with the .NET 8 SDK and .NET Framework 4.8 reference assemblies (or let the SDK restore the reference assemblies from NuGet). Both targets load `%AZ_BATCH_NODE_STARTUP_DIR%\wd\azfilessmbmi\Microsoft.Azure.AzFilesSmbMI.dll` and its staged x64 native dependency. Use a 64-bit host with the corresponding runtime installed.
+Build on Windows with the .NET 10 SDK. On a Batch node, the worker loads `%AZ_BATCH_NODE_STARTUP_DIR%\wd\azfilessmbmi\Microsoft.Azure.AzFilesSmbMI.dll` and its staged x64 native dependency.
 
 ## Local LUID Smoke Test (No Azure Resources Needed)
 
 ```powershell
-.\samples\DotNetLongRunningWorker\bin\Release\net8.0-windows\DotNetLongRunningWorker.exe --self-test-luid
-.\samples\DotNetLongRunningWorker\bin\Release\net48\DotNetLongRunningWorker.exe --self-test-luid
+.\samples\DotNetLongRunningWorker\bin\Release\net10.0-windows\DotNetLongRunningWorker.exe --self-test-luid
 ```
 
 ## Run Inside an Azure Batch Task
 
+Publish for the x64 Windows node and stage the entire publish directory as task resource files. The pool start task stages the SMB client, not the .NET runtime. For this framework-dependent build, install or stage a current x64 .NET 10 runtime; the node does not need the SDK.
+
 ```powershell
-DotNetLongRunningWorker.exe `
+dotnet publish samples\DotNetLongRunningWorker\DotNetLongRunningWorker.csproj -c Release -r win-x64 --self-contained false
+```
+
+In the task working directory, use the installed `dotnet.exe`, or its full path if the runtime is staged with the task:
+
+```powershell
+dotnet .\DotNetLongRunningWorker.dll `
   --storage-account <storage-account-name> `
   --share hpcshare `
   --client-id <uami-client-id> `
   --poll-seconds 30
 ```
+
+For a bounded check, add `--poll-seconds 2 --max-iterations 3`. We ran this build as a NonAdmin Windows Server 2022 Batch task with the x64 .NET 10.0.16 runtime staged alongside the task. The worker verified all three SMB heartbeats and exited with code `0`; a separate client read the final heartbeat through FileREST. This confirms initial ticket acquisition and refresh health polling, not a renewal across ticket expiry.

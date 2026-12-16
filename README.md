@@ -2,7 +2,7 @@
 
 Access Azure Files from non-domain-joined Windows Azure Batch nodes using a pool user-assigned managed identity for SMB and Microsoft Entra FileREST (`--backup-intent`) on the client. The template deploys Windows Server 2022, disables shared-key access on both storage accounts, and enables only Entra authentication on the Batch account.
 
-> **Read the full engineering deep dive:** [`blog/azure-hpc-blog-keyless-smb-windows-batch.md`](blog/azure-hpc-blog-keyless-smb-windows-batch.md) — covers the Win32 `LsaConnectUntrusted` / `KerbSubmitTicketMessage` mechanics, IMDS-to-Kerberos protocol flow, and the four undocumented Azure Batch & Windows LSA pitfalls diagnosed against live pools and `Azure/AzFilesSmbMIClient` source.
+> [Read the walkthrough: Access Azure Files from Windows Azure Batch tasks without storage account keys](blog/azure-hpc-blog-keyless-smb-windows-batch.md). See how a Batch task launches an existing Windows application or script with access to UNC paths or a mapped drive.
 
 ---
 
@@ -57,7 +57,7 @@ flowchart LR
 
 ---
 
-## Four Azure Batch & Windows Pitfalls Solved Here
+## Implementation notes for keyless SMB on Windows
 
 1. **The CLI `refresh` command waits after acquiring a ticket.** Its default wait is `int.MaxValue` seconds (about 68 years) unless an error ends it earlier. Do not run it synchronously in a `waitForSuccess` start task.
 2. **A user SID and a logon session ID are not interchangeable.** Stage the client once in the startup working directory; acquire a ticket inside each task. Ordinary child processes inherit the task's logon session. The demo checks the SID and session separately.
@@ -96,7 +96,7 @@ The template does **not** create a VNet, private endpoints, private DNS links, o
 
 - Azure CLI (`az`) with Bicep (`az bicep version`) and PowerShell 5.1 or PowerShell 7+
 - A registered `PSGallery` repository with access to the pinned client, or pass `-Repository <trusted-mirror>` to the staging script. Only the publisher needs this access, not Batch nodes.
-- `.NET 8 SDK` (to build the optional `DotNetLongRunningWorker` sample)
+- .NET 10 SDK (only needed to build the optional `DotNetLongRunningWorker` sample)
 - A disposable **new** resource group, regional Batch/VM quota for one node, and an identity allowed to deploy resources and assign roles. Start fresh: incremental deployments do not remove older account-wide grants.
 - The identity that resizes the pool and submits the job needs [Azure Batch Data Contributor](https://learn.microsoft.com/azure/batch/batch-role-based-access-control) on the Batch account or equivalent permissions. The template assigns storage roles, not this Batch role.
 - Check the **Batch account's dedicated-core quota for the VM family**, not just regional VM availability or total Batch cores. Set `vmSize` in the parameter file to a family with quota; the Sweden Central verification used `Standard_D4ds_v4`.
@@ -194,10 +194,9 @@ az bicep build --file infra\main.bicep --stdout | Out-Null
 # Exercise the generated Windows task command and rejection of incorrect results (Pester 5+)
 Invoke-Pester .\tests\KeylessSmbDemo.Tests.ps1
 
-# Build and smoke-test the C# long-running worker (net8.0-windows + net48)
+# Build and smoke-test the .NET 10 Windows worker
 dotnet build samples\DotNetLongRunningWorker\DotNetLongRunningWorker.csproj -c Release
-.\samples\DotNetLongRunningWorker\bin\Release\net8.0-windows\DotNetLongRunningWorker.exe --self-test-luid
-.\samples\DotNetLongRunningWorker\bin\Release\net48\DotNetLongRunningWorker.exe --self-test-luid
+.\samples\DotNetLongRunningWorker\bin\Release\net10.0-windows\DotNetLongRunningWorker.exe --self-test-luid
 ```
 
 ---
@@ -215,7 +214,7 @@ dotnet build samples\DotNetLongRunningWorker\DotNetLongRunningWorker.csproj -c R
 │       ├── identity.bicep                            # Pool User-Assigned Managed Identity
 │       └── storage.bicep                             # Staging Blob + SMBOAuth Azure Files + RBAC
 ├── samples/
-│   └── DotNetLongRunningWorker/                      # C# worker (net8.0-windows & net48) using SmbRefreshCredential
+│   └── DotNetLongRunningWorker/                      # .NET 10 Windows worker using SmbRefreshCredential
 ├── scripts/
 │   ├── Connect-BatchSmbShare.ps1                     # Reusable Batch task/worker SMBOAuth helper
 │   ├── bootstrap-files.json                          # Files staged by the uploader and downloaded by Batch
