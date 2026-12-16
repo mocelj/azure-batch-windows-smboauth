@@ -1,0 +1,40 @@
+using './main.bicep'
+
+// Copy this file to `infra/main.bicepparam` (gitignored) and customize for your environment.
+// Deploy with:
+//   az deployment group create --resource-group <resource-group-name> --template-file infra/main.bicep --parameters infra/main.bicepparam
+
+param namePrefix = 'batchsmb'
+param fileStorageSkuName = 'Standard_LRS' // Use 'Premium_LRS' for high-throughput / low-latency HPC shares
+param fileShareName = 'hpcshare'
+param fileShareQuotaGiB = 100
+
+param poolName = 'win2022-smboauth'
+param vmSize = 'Standard_D4s_v5'
+param windowsImageSku = '2022-datacenter-smalldisk-g2'
+param taskSlotsPerNode = 4
+
+// Recommended deployment sequence:
+// 1. Deploy with targetDedicatedNodes = 0 (and optionally set clientPrincipalId below) so storage
+//    accounts, least-privilege RBAC, and the Batch pool definition exist before nodes boot.
+// 2. Run `./scripts/Stage-AzFilesSmbMIClient.ps1 -StagingStorageAccountName <staging-account-name>`.
+// 3. Scale the pool up (`az batch pool resize --pool-id win2022-smboauth --target-dedicated-nodes 1`)
+//    so the startTask pulls the staged binaries via Managed Identity resourceFiles on first boot.
+param targetDedicatedNodes = 0
+
+// Optional: Grant your developer / orchestrator Entra principal ID:
+//   - `Storage Blob Data Contributor` on the staging account (for Stage-AzFilesSmbMIClient.ps1)
+//   - `Storage File Data Privileged Contributor` at the Azure Files account scope (for FileREST --backup-intent)
+// Retrieve your signed-in user object ID with: `az ad signed-in-user show --query id -o tsv`
+param clientPrincipalId = ''
+param clientPrincipalType = 'User'
+
+// Optional Private Networking:
+// When deploying into a locked-down VNet with Private Endpoints (`privatelink.file.core.windows.net`
+// and `privatelink.blob.core.windows.net`), ensure the Batch subnet NSG allows outbound:
+//   - TCP 80 to 169.254.169.254/32 (Azure IMDS OAuth token endpoint over link-local HTTP)
+//   - TCP 443 to Storage / Private Endpoints (startTask Blob download + ?restype=service&comp=kerbticket)
+//   - TCP 445 to the Azure Files Private Endpoint IP (SMB3 Kerberos traffic)
+param storagePublicNetworkAccess = 'Enabled'
+param subnetId = ''
+param disablePublicIpAddresses = false

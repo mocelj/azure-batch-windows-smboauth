@@ -7,3 +7,9 @@ obj/
 *.nupkg
 packages/
 scratch/
+TestResults/
+artifacts/
+*.bicepparam
+!*.bicepparam.example
+infra/*.json
+infra/modules/*.json
