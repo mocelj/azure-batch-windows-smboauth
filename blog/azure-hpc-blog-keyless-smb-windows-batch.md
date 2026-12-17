@@ -2,11 +2,13 @@
 
 # Access Azure Files from Windows Azure Batch tasks without storage account keys
 
-Your Windows application or script already reads input from a file share and writes its results there. You want to run it on Azure Batch without using a storage account key or changing the paths it expects. The change belongs in the Batch task's launch command: a wrapper connects to Azure Files using the pool's managed identity, then starts the workload.
+Many traditional Windows HPC applications rely on shared file storage to read input data and write results. When moving these workloads to Azure Batch, we often want to preserve this behavior without modifying the application or introducing storage account keys.
 
-The node joins the pool **without mounting the share**. The start task stages the Azure Files SMB client. Each task that needs the share gets a Kerberos ticket in its own Windows logon session. If the workload expects `S:\jobs`, the wrapper [maps the drive letter](#run-an-application-that-requires-a-drive-letter) in that session. If the workload [opens a UNC path directly](#launch-an-existing-application-without-changing-its-code), such as `\\mystorage.file.core.windows.net\hpcshare\jobs`, it needs no drive mapping.
+Azure Files provides SMB file shares that Windows applications can access using familiar drive letters or UNC paths. By combining Azure Files with managed identities and Microsoft Entra Kerberos authentication, we can provide secure, identity-based access without embedding storage credentials in scripts.
 
-Only the workload needs SMB access. The client that submits the job can sign in with Microsoft Entra ID and use FileREST over HTTPS to upload inputs to the same share before the task runs and download results afterward.
+When Azure Batch starts a workload task, a lightweight wrapper script runs inside the task and uses the pool’s managed identity to connect to Azure Files over SMB. If the application expects a drive letter, the wrapper maps it before launching the application in the same Windows logon session. The application can keep using familiar paths such as `S:\jobs` without any code changes.
+
+Job submission and file access can also be handled independently. For example, a client application can upload input files and retrieve results through the Azure Files REST API using Microsoft Entra authentication, while the compute nodes access the same files over SMB.
 
 ---
 
@@ -125,11 +127,37 @@ sequenceDiagram
 
 ## When the node joins: stage the SMB client
 
-The start task prepares **files**, not credentials. It runs under a task-scoped `NonAdmin` account. Batch uses the pool identity to download the client and wrapper scripts as [resource files](https://learn.microsoft.com/azure/batch/resource-files#managed-identity) into the start task's working directory, then runs a local logon-session probe. Pool-scoped `NonAdmin` tasks can read the files there without being able to replace them. The node's shared directory, by contrast, is writable by other tasks.
+### Preparing the Batch compute node
 
-The [staging script](../scripts/Stage-AzFilesSmbMIClient.ps1) prepares two copies of the native DLL because the command-line client and an in-process worker find it differently. PowerShell Gallery's `AzFilesSmbMIClient` 1.3.0 package puts three files side by side in `bin\`: the `AnyCPU` executable (`Prefer32Bit=false`), the `AnyCPU` managed wrapper `Microsoft.Azure.AzFilesSmbMI.dll`, and the 64-bit native library `AzFilesSmbMI.dll`.
+The Batch start task is responsible for preparing the compute node, not for establishing the SMB connection. Authentication takes place later, within the Windows logon session of each workload task.
 
-The executable finds the native DLL beside itself. When a 64-bit PowerShell or .NET worker loads the wrapper instead, `[DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]` excludes `PATH` and does not search the wrapper's own directory by default on .NET Framework. `NativeLibraryLoader.EnsureLoaded()` looks under `runtimes\win-x64\native\` or `x64\`, relative to the application or wrapper assembly directory. A flat-only layout can therefore produce `DllNotFoundException` (`0x8007007E`). The staged layout serves both callers:
+In our implementation, the start task runs under a task-scoped `NonAdmin` account. Azure Batch uses the pool's managed identity to download the Azure Files SMB client and accompanying wrapper scripts as resource files into the start task's working directory. The start task also runs a small diagnostic check to inspect the local Windows logon session.
+
+Using the start task's working directory is a deliberate choice. Workload tasks running under a pool-scoped `NonAdmin` account can read the staged files but cannot modify or replace them. This provides an additional level of protection compared to the node's shared directory, which is writable by other tasks.
+
+### Preparing the Azure Files SMB client
+
+There is one implementation detail worth highlighting when preparing the Azure Files SMB client: how the native DLL is located and loaded.
+
+The `AzFilesSmbMIClient` package (version 1.3.0), available from the PowerShell Gallery, contains three components in its `bin\` directory:
+
+| Component | Description |
+| --- | --- |
+| `AzFilesSmbMIClient.exe` | AnyCPU command-line executable with `Prefer32Bit=false` |
+| `Microsoft.Azure.AzFilesSmbMI.dll` | AnyCPU managed .NET wrapper |
+| `AzFilesSmbMI.dll` | 64-bit native library |
+
+When using the command-line executable, the native DLL can be located alongside the executable. However, when integrating the managed wrapper directly into a 64-bit PowerShell or .NET worker process, the DLL loading behavior is different.
+
+The managed wrapper uses `DefaultDllImportSearchPaths` with `DllImportSearchPath.SafeDirectories`, which excludes directories specified in the `PATH` environment variable. Under .NET Framework, the wrapper's own assembly directory is not automatically included in this search.
+
+The wrapper's `NativeLibraryLoader.EnsureLoaded()` implementation also looks for the native library in architecture-specific subdirectories, such as `runtimes\win-x64\native\` or `x64\`, relative to the application or wrapper assembly directory.
+
+Simply placing all three files in the same directory can therefore result in a `DllNotFoundException (0x8007007E)` when using the managed wrapper directly.
+
+To accommodate both execution models, our staging script places the native DLL in two locations. This allows us to use either the command-line client or integrate the managed wrapper directly into a long-running HPC worker process.
+
+The resulting directory structure looks as follows:
 
 ```text
 %AZ_BATCH_NODE_STARTUP_DIR%\wd\azfilessmbmi\
@@ -145,9 +173,13 @@ The executable finds the native DLL beside itself. When a 64-bit PowerShell or .
 
 ## When the task starts: authenticate and launch the workload
 
-Two tasks can run on the same node under the same Windows account and still have separate Kerberos caches. The account's security identifier (SID) tells you **who** is running; the LUID tells you **which sign-in session** holds the ticket. A ticket acquired during `startTask` is not a credential that later workload tasks can inherit.
+An important detail to understand is that two Batch tasks running on the same compute node under the same Windows account do not necessarily share the same Kerberos ticket cache.
 
-For a task that will finish before its ticket expires, the wrapper runs the client's `set` command:
+While the Security Identifier (SID) identifies the Windows account, the Locally Unique Identifier (LUID) identifies the individual logon session associated with the Kerberos ticket cache.
+
+This explains why acquiring a Kerberos ticket during the start task is not sufficient. Each workload task needs to establish authentication within its own logon session.
+
+For workloads expected to complete within the lifetime of the Kerberos ticket, the wrapper simply invokes the Azure Files SMB client's `set` command:
 
 ```powershell
 AzFilesSmbMIClient.exe set `
@@ -155,13 +187,21 @@ AzFilesSmbMIClient.exe set `
   --clientId "<uami-client-id>"
 ```
 
-`set` reports the remaining validity and exits. The ticket stays in the task's logon session. An application launched by the wrapper inherits that session and can use the ticket; so can a script that runs in the wrapper's session. A process launched as another user or on another node needs its own credential.
+The `set` command reports the remaining validity of the Kerberos ticket and exits. The ticket remains available in the task's Windows logon session, allowing any application or script launched by the wrapper within the same session to access the Azure Files share without additional authentication.
+
+Processes running in a different logon session or on another compute node need to acquire their own Kerberos ticket.
 
 ### Launch an existing application without changing its code
 
-For this example, the task runs `Solver.exe`, an existing application that accepts `--input` and `--output` file paths. To use your own application or script, replace the invocation with its usual command and arguments.
+In this example, we use an existing application, `Solver.exe`, which accepts input and output file paths through the `--input` and `--output` arguments. To adapt this example to your own HPC workload, simply replace the application invocation with your usual command and arguments.
 
-Supply `Solver.exe` and the wrapper below as task resource files in the task working directory. Set `SMB_STORAGE_ACCOUNT`, `SMB_SHARE_NAME`, and `UAMI_CLIENT_ID` in the task's `environmentSettings`, as in the [demo submitter](../scripts/Invoke-KeylessSmbDemo.ps1). Stage `jobs\run-001\input.json` on the share first.
+Before submitting the Batch task, we need to prepare a few things:
+
+- Include `Solver.exe` and the wrapper script below as task resource files so that both are available in the task's working directory.
+- Configure the `SMB_STORAGE_ACCOUNT`, `SMB_SHARE_NAME`, and `UAMI_CLIENT_ID` environment variables through the task's `environmentSettings`, as illustrated in the [demo submission code](../scripts/Invoke-KeylessSmbDemo.ps1).
+- Upload the input file to `jobs\run-001\input.json` on the Azure Files share.
+
+With these prerequisites in place, the wrapper can establish the SMB connection and launch the application.
 
 ```powershell
 # Run-Solver.ps1
@@ -175,7 +215,7 @@ $outputPath = Join-Path $share.UncPath 'jobs\run-001\output.json'
 exit $LASTEXITCODE
 ```
 
-Set the Batch task's `commandLine` to:
+To launch the workload, we configure the Batch task's `commandLine` as follows:
 
 ```text
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Run-Solver.ps1
@@ -183,11 +223,15 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Run-So
 
 If authentication fails, the wrapper stops before launching the application. Otherwise, Batch receives the application's exit code.
 
-Windows can [open an Azure file share by UNC path without mapping a drive](https://learn.microsoft.com/azure/storage/files/storage-how-to-use-files-windows#use-an-azure-file-share-with-windows). In `\\mystorage.file.core.windows.net\hpcshare\jobs\run-001\input.json`, the first two components already tell Windows which server and share to open. On first access (normally the helper's share probe), the Windows SMB client connects over TCP 445 using the cached `cifs/mystorage.file.core.windows.net` ticket. The application opens the input file with its usual file APIs.
+There is no need to map a network drive when the application [supports UNC paths directly](https://learn.microsoft.com/azure/storage/files/storage-how-to-use-files-windows#use-an-azure-file-share-with-windows). A path such as `\\mystorage.file.core.windows.net\hpcshare\jobs\run-001\input.json` already identifies the storage endpoint, file share, and location of the input file.
+
+On first access, the Windows SMB client establishes a connection over TCP port 445 using the Kerberos ticket cached in the task's logon session.
+
+All of this happens transparently to the HPC application, which continues to read and write files using its existing file system APIs.
 
 ### Run an application that requires a drive letter
 
-If the workload expects `S:`, keep its paths unchanged. Use this version of `Run-Solver.ps1` with the same Batch `commandLine` and environment settings shown above:
+If your existing HPC application relies on a mapped network drive, such as `S:`, there is no need to change its file paths. We can achieve this using a slightly modified version of `Run-Solver.ps1`, while keeping the Batch task's command line and environment settings unchanged:
 
 ```powershell
 # Run-Solver.ps1 (drive-letter variant)
@@ -200,11 +244,19 @@ $share = & $helper -StorageAccountName $env:SMB_STORAGE_ACCOUNT `
 exit $LASTEXITCODE
 ```
 
-The helper first acquires the Kerberos ticket, then maps `S:` to `\\<account>.file.core.windows.net\<share>` with `net use /persistent:no`. The workload sees the mapping because it runs in the **same Windows logon session**. Even an application with hard-coded `S:` paths can run with its usual arguments.
+The helper script first acquires the Kerberos ticket and then maps the Azure Files share to the `S:` drive using `net use` with the `/persistent:no` option.
 
-Each task that needs `S:` creates its own mapping. Reserve a letter for the task: the helper maps an unused letter directly and removes an existing SMB mapping only if it uses that letter. The `/persistent:no` option keeps Windows from recording the mapping in the pool user's registry hive (`HKCU\Network\S`), where it could appear unavailable in a later session or cause `System error 85 (The local device name is already in use)`.
+Since the application runs within the same Windows logon session, it has access to the mapped network drive. This allows even legacy HPC applications with hard-coded references to `S:` to run without modifying their existing file paths or command-line arguments.
 
-**PowerShell wrapper startup.** On our Windows Server 2022 Batch node, the first `Join-Path` call in a fresh `NonAdmin` task paused while Windows PowerShell discovered the module that provides it. If you see this delay, put these two lines at the top of either wrapper, before its first `Join-Path` call:
+Each Batch task that requires a mapped network drive establishes its own mapping. We recommend reserving a dedicated drive letter for the workload. The helper checks whether the requested drive letter is already mapped and, if necessary, removes only the existing SMB mapping associated with that letter.
+
+Using `/persistent:no` is particularly important in this scenario. It prevents Windows from persisting the drive mapping in the pool user's registry hive (`HKCU\Network\S`). Otherwise, subsequent logon sessions could encounter disconnected network drives or mapping conflicts, such as `System error 85 (The local device name is already in use)`.
+
+**A note on PowerShell startup performance**
+
+During our testing on a Windows Server 2022 Azure Batch compute node, we observed an unexpected delay when executing the first `Join-Path` command within a new `NonAdmin` task. The delay occurred during Windows PowerShell's module discovery process.
+
+If you encounter similar behavior in your environment, add the following two lines at the beginning of either wrapper script, before the first invocation of `Join-Path`:
 
 ```powershell
 Import-Module Microsoft.PowerShell.Management -ErrorAction Stop
@@ -215,18 +267,22 @@ In the UNC workload test, the imports removed the startup delay for `NonAdmin` t
 
 ### Keep the credential current for a long-running worker
 
-If you don't know how long the workload will run, add `-RefreshInProcess` to the helper call in either wrapper above. Keep the wrapper running until the workload finishes: the **wrapper process** owns the timer that renews the ticket.
+For long-running HPC workloads, or when the execution time is not known in advance, we can enable automatic Kerberos ticket renewal by adding the `-RefreshInProcess` parameter to the helper call in either of the wrapper scripts above.
 
-The CLI also offers a `refresh` command:
+It is important to keep the wrapper process running for the entire duration of the workload, as it manages the timer responsible for renewing the Kerberos ticket.
+
+Alternatively, the command-line client provides a dedicated `refresh` command:
 
 ```powershell
 # DO NOT run this synchronously in a Batch startTask or task wrapper!
 AzFilesSmbMIClient.exe refresh --uri "https://<storage-account-name>.file.core.windows.net/" --clientId "<uami-client-id>"
 ```
 
-Here the CLI itself stays alive to manage renewal. Its default wait is `int.MaxValue` seconds (about 68 years), ending earlier on a refresh error. That's a process wait, not a ticket lifetime. If a `waitForSuccess` start task invokes the command synchronously, Batch waits for the process to exit before scheduling work.
+Unlike the `set` command, the `refresh` command keeps the CLI process running to manage Kerberos ticket renewal. By default, the process waits for up to `int.MaxValue` seconds (approximately 68 years), unless a refresh error occurs. This value defines how long the process remains active, not the lifetime of the Kerberos ticket itself.
 
-A .NET worker can own the timer itself by calling the managed wrapper directly:
+This distinction is particularly important in Azure Batch. If the command is executed synchronously as part of a start task with `waitForSuccess` enabled, Batch will wait for the process to complete before scheduling workload tasks on the compute node, effectively blocking workload execution.
+
+For .NET-based HPC workers, another option is to integrate ticket renewal directly into the worker process using the managed wrapper:
 
 ```csharp
 // Waits for initial ticket insertion, returns S_OK (0), and leaves a native
@@ -234,15 +290,23 @@ A .NET worker can own the timer itself by calling the managed wrapper directly:
 int hr = AzFilesSmbMI.SmbRefreshCredential(fileEndpointUri, uamiClientId);
 ```
 
-`SmbRefreshCredentialInternal` waits on `initialRefreshEvent` for the first ticket and then returns. A native threadpool timer (`PTP_TIMER`) handles subsequent refreshes while the worker is alive. The [worker sample](../samples/DotNetLongRunningWorker/) polls `SmbWaitForRefreshFailure(uri, timeoutMilliseconds: 0)` between heartbeats; `S_FALSE` means no refresh failure was signaled.
+Under the hood, `SmbRefreshCredentialInternal` waits for the initial Kerberos ticket to become available, using `initialRefreshEvent` as its synchronization mechanism. Once the initial ticket has been acquired, the function returns, allowing the worker to continue its normal execution.
+
+Subsequent ticket renewals are handled in the background by a native Windows thread pool timer (`PTP_TIMER`) for as long as the worker process remains active.
+
+In our [worker example](../samples/DotNetLongRunningWorker/), we check for potential renewal failures between heartbeats by calling `SmbWaitForRefreshFailure(uri, timeoutMilliseconds: 0)`. This is a non-blocking check, where a return value of `S_FALSE` indicates that no refresh failure has been signaled.
 
 ---
 
 ## Transfer job inputs and results over HTTPS
 
-The workload needs SMB access. The client submitting the job does not. A workstation or CI runner can put `input.json` on the same share and retrieve the result over FileREST on TCP 443, even when its network blocks TCP 445. It still needs an HTTPS route to the file endpoint.
+While the HPC workload requires SMB access to Azure Files, the client submitting the Batch job does not necessarily need to use the same protocol.
 
-Create the share through the management plane. For operations on files and directories, use Microsoft Entra authentication with *backup intent*. Here's how to stage the input used by the wrapper:
+A client running on a workstation or a CI/CD runner can upload input files and download results from the same Azure Files share using the FileREST API over HTTPS (TCP port 443). This is particularly useful in corporate environments where outbound SMB traffic (TCP port 445) is blocked. The only network requirement for file transfers is HTTPS connectivity to the Azure Files endpoint.
+
+In our example, we create the file share through the Azure management plane and use Microsoft Entra ID authentication with backup intent for file and directory operations. The client must have the corresponding privileged data access permissions.
+
+The following example demonstrates how to upload the input file required by our workload:
 
 ### Azure CLI
 
@@ -280,29 +344,86 @@ var shareClient = new ShareClient(shareUri, new DefaultAzureCredential(), option
 
 ### Grant the orchestrator access to one share
 
-Assign the orchestrator **`Storage File Data Privileged Contributor`** on the **demo share**. Backup intent permits privileged reads and writes regardless of file ACLs, so do not grant it on unrelated shares. The [FileREST authorization guide](https://learn.microsoft.com/azure/storage/files/authorize-oauth-rest) distinguishes the management resource path (`fileServices/default/shares/<name>`) from the RBAC data scope (`fileServices/default/fileshares/<name>`). A plain SMB Share Contributor role lacks the backup-semantics actions. The pool UAMI's SMB MI Admin role is a separate, account-wide grant.
+To enable the orchestrator to upload input files and retrieve results using FileREST, we assign the **Storage File Data Privileged Contributor** role at the scope of the demo file share.
+
+Since backup intent allows privileged read and write operations regardless of file-level and directory-level access control lists (ACLs), it is important to restrict this role assignment to the file share required by the workload.
+
+When configuring the role assignment, pay particular attention to the distinction between the management resource path (`fileServices/default/shares/<name>`) and the RBAC data access scope (`fileServices/default/fileshares/<name>`), as described in the [FileREST authorization guide](https://learn.microsoft.com/en-us/azure/storage/files/authorize-oauth-rest).
+
+The standard Storage File Data SMB Share Contributor role is not sufficient for this scenario, as it does not include the permissions required for backup intent.
+
+Note that this role assignment is independent of the account-wide **Storage File Data SMB MI Admin** role assigned to the Batch pool's user-assigned managed identity (UAMI). The two identities serve different purposes: one provides REST-based data access for the orchestrator, while the other enables SMB access for the HPC workload.
 
 ---
 
 ### Decide which workloads can share the pool
 
-Separate logon sessions keep one task from inheriting another's cached ticket. They do not keep either task from requesting a *new* ticket with the same pool identity. If two workloads must not have the same access to files, put them in separate pools with separate identities and storage permissions. Keep the SMB account dedicated to workloads trusted with the pool identity's admin access.
+An important security consideration is the distinction between logon session isolation and workload isolation.
 
-The same principle applies to executable code: the pool needs read access to the bootstrap container, but only trusted publishers should be able to write to it. Local administrators can also change the node. The [Batch user account guidance](https://learn.microsoft.com/azure/batch/batch-user-accounts) explains why the pool, rather than a task slot, is the security boundary.
+While separate Windows logon sessions prevent tasks from sharing cached Kerberos tickets, they do not prevent individual tasks from acquiring their own tickets using the same pool's managed identity. If workloads require different levels of access to data, they should run in separate Batch pools with dedicated managed identities and appropriate storage permissions.
+
+Given the administrative SMB permissions assigned to the pool's managed identity, we recommend using a dedicated storage account for workloads that share the same trust boundary.
+
+The same principle applies to scripts and application binaries. While the pool's managed identity requires read access to the bootstrap container, write access should be restricted to trusted publishers. Local administrators on the compute nodes must also be considered part of this trust boundary, as they can modify the local execution environment.
+
+As explained in the [Batch user account guidance](https://learn.microsoft.com/en-us/azure/batch/batch-user-accounts), the **Batch pool, rather than an individual task slot, should be treated as the security boundary** when designing environments for workloads with different security and data access requirements.
 
 ---
 
-## What we verified on Azure Batch
+## What we validated on Azure Batch
 
-In December 2026, we tested keyless access to Azure Files on a single non-domain-joined Windows Server 2022 Gen2 node (`Standard_D4ds_v4`) in Sweden Central. Both storage accounts had shared keys and public access disabled. A private client with its own managed identity staged the files.
+In December 2026, we put this approach to the test on Azure Batch, using a non-domain-joined Windows Server 2022 Gen2 compute node (`Standard_D4ds_v4`) in Sweden Central.
 
-Two pool-scoped `NonAdmin` tasks on that node each read the input and wrote the expected sum (`1010`) over SMB. When the client retrieved their outputs over FileREST, the records showed the same Windows SID but different logon LUIDs. The tickets reported 86,400 and 86,399 seconds of remaining validity. The client could list the demo share; listing an existing sibling share with the same identity returned `403 AuthorizationPermissionMismatch`.
+Both storage accounts were configured with shared key access and public network access disabled. A separate client with private network connectivity used its own managed identity to prepare the input files and retrieve the results.
 
-The optional Admin comparison passed separately. The diagnostic probe confirmed that a child process inherited its parent's LUID and read the share without a persistent drive mapping.
+### SMB access and Windows logon sessions
 
-On a fresh Windows Server 2022 node, a NonAdmin task ran the drive-letter wrapper shown above with `S:` initially unused, then ran it again in the same logon session with `S:` already mapped. Both times the child executable read its input and wrote its result through `S:` without leaving a persistent mapping. A separate client retrieved the final output over FileREST and verified its contents.
+We ran two Batch tasks on the same compute node using pool-scoped `NonAdmin` accounts. Both tasks successfully read the input file, performed the calculation, and wrote the expected result (1010) back to the Azure Files share over SMB.
 
-We also tested the [.NET 10 worker](../samples/DotNetLongRunningWorker/) as a `NonAdmin` task on a fresh Windows Server 2022 Batch node. The worker reported .NET 10.0.16 (x64), initialized in-process refresh, checked its health, and wrote and read back three heartbeats over SMB. A separate client downloaded the final heartbeat through FileREST and confirmed it matched the worker's task, logon session, and iteration. These runs did not span a ticket renewal at expiry or cover Server 2019 or 2025.
+After retrieving the results through FileREST, we confirmed that both tasks ran under the same Windows security identifier (SID) but had different logon session identifiers (LUIDs). Their Kerberos tickets reported remaining validity periods of 86,400 and 86,399 seconds, respectively, approximately 24 hours.
+
+We also successfully tested the same scenario using an `Admin` account. An additional diagnostic test confirmed that a child process inherited its parent's logon session (LUID) and could access the file share without requiring a persistent network drive mapping.
+
+### Client-side access and RBAC permissions
+
+From the client side, we successfully retrieved the workload results and listed the contents of the demo file share using FileREST.
+
+To validate the scope of the client's RBAC permissions, we attempted to list the contents of another file share within the same storage account using the same identity. As expected, the request failed with `403 AuthorizationPermissionMismatch`.
+
+This confirmed that the client's privileged FileREST access was restricted to the intended file share in our tested configuration.
+
+### Supporting applications that require mapped network drives
+
+On a freshly provisioned Windows Server 2022 Batch compute node, we tested the drive-letter version of the wrapper under a `NonAdmin` account.
+
+We executed the wrapper twice within the same Windows logon session:
+
+- With `S:` initially available and no existing drive mapping.
+- With `S:` already mapped from the previous execution.
+
+In both scenarios, the child application successfully read its input and wrote its results through the `S:` drive without creating a persistent drive mapping in the Windows user profile.
+
+A separate client subsequently retrieved the final output through FileREST and verified its contents.
+
+### In-process ticket refresh with a .NET worker
+
+Finally, we tested the [.NET 10 worker](../samples/DotNetLongRunningWorker/) on another freshly provisioned Windows Server 2022 Batch compute node, again running under a `NonAdmin` account.
+
+The worker reported .NET version 10.0.16 (x64), successfully initialized in-process Kerberos ticket refresh, monitored its refresh status, and wrote and read back three heartbeat records over SMB.
+
+To validate the end-to-end data flow, a separate client downloaded the final heartbeat through FileREST and confirmed that its contents matched the worker's task identifier, Windows logon session, and execution iteration.
+
+### Scope and limitations of our testing
+
+These tests successfully demonstrated keyless SMB access from Azure Batch compute nodes, logon-session-specific authentication, non-persistent drive mappings, share-scoped FileREST access, and the initialization and monitoring of in-process Kerberos ticket refresh.
+
+However, it is important to highlight what we have not yet validated:
+
+- Continuous workload execution across a Kerberos ticket renewal cycle.
+- Long-running ticket refresh behavior and recovery from refresh failures.
+- Compatibility with Windows Server 2019 and Windows Server 2025.
+
+The results presented in this article are therefore specific to the tested Windows Server 2022 configuration.
 
 ## Try the reference implementation
 
