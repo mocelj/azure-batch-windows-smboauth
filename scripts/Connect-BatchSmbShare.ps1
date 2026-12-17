@@ -176,8 +176,10 @@ $normalizedDrive = $null
 if (-not [string]::IsNullOrWhiteSpace($DriveLetter)) {
     $normalizedDrive = ('{0}:' -f $DriveLetter.TrimEnd(':').ToUpperInvariant())
 
-    # Clear any stale mapping inside the current logon session before creating a non-persistent mapping.
-    & net.exe use $normalizedDrive /delete /yes 2>$null | Out-Null
+    # An unused letter is normal in a fresh Batch logon session.
+    if (Get-SmbMapping -ErrorAction Stop | Where-Object { $_.LocalPath -eq $normalizedDrive }) {
+        Remove-SmbMapping -LocalPath $normalizedDrive -UpdateProfile -Force -ErrorAction Stop
+    }
 
     $netUseOutput = & net.exe use $normalizedDrive $uncPath /persistent:no 2>&1
     if ($LASTEXITCODE -ne 0) {

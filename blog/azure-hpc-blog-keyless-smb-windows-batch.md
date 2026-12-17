@@ -1,3 +1,5 @@
+![Windows Azure Batch compute cluster authenticating through a Managed Identity cryptographic shield—with a legacy storage key dissolving—to an Azure Files cloud share.](images/hero-keyless-smb-windows-batch.png)
+
 # Access Azure Files from Windows Azure Batch tasks without storage account keys
 
 Your Windows application or script already reads input from a file share and writes its results there. You want to run it on Azure Batch without using a storage account key or changing the paths it expects. The change belongs in the Batch task's launch command: a wrapper connects to Azure Files using the pool's managed identity, then starts the workload.
@@ -200,7 +202,7 @@ exit $LASTEXITCODE
 
 The helper first acquires the Kerberos ticket, then maps `S:` to `\\<account>.file.core.windows.net\<share>` with `net use /persistent:no`. The workload sees the mapping because it runs in the **same Windows logon session**. Even an application with hard-coded `S:` paths can run with its usual arguments.
 
-Each task that needs `S:` creates its own mapping. Reserve a letter the task is not already using: the helper removes an existing network mapping for that letter before assigning it. The `/persistent:no` option keeps Windows from recording the mapping in the pool user's registry hive (`HKCU\Network\S`), where it could appear unavailable in a later session or cause `System error 85 (The local device name is already in use)`.
+Each task that needs `S:` creates its own mapping. Reserve a letter for the task: the helper maps an unused letter directly and removes an existing SMB mapping only if it uses that letter. The `/persistent:no` option keeps Windows from recording the mapping in the pool user's registry hive (`HKCU\Network\S`), where it could appear unavailable in a later session or cause `System error 85 (The local device name is already in use)`.
 
 **PowerShell wrapper startup.** On our Windows Server 2022 Batch node, the first `Join-Path` call in a fresh `NonAdmin` task paused while Windows PowerShell discovered the module that provides it. If you see this delay, put these two lines at the top of either wrapper, before its first `Join-Path` call:
 
@@ -297,6 +299,8 @@ In December 2026, we tested keyless access to Azure Files on a single non-domain
 Two pool-scoped `NonAdmin` tasks on that node each read the input and wrote the expected sum (`1010`) over SMB. When the client retrieved their outputs over FileREST, the records showed the same Windows SID but different logon LUIDs. The tickets reported 86,400 and 86,399 seconds of remaining validity. The client could list the demo share; listing an existing sibling share with the same identity returned `403 AuthorizationPermissionMismatch`.
 
 The optional Admin comparison passed separately. The diagnostic probe confirmed that a child process inherited its parent's LUID and read the share without a persistent drive mapping.
+
+On a fresh Windows Server 2022 node, a NonAdmin task ran the drive-letter wrapper shown above with `S:` initially unused, then ran it again in the same logon session with `S:` already mapped. Both times the child executable read its input and wrote its result through `S:` without leaving a persistent mapping. A separate client retrieved the final output over FileREST and verified its contents.
 
 We also tested the [.NET 10 worker](../samples/DotNetLongRunningWorker/) as a `NonAdmin` task on a fresh Windows Server 2022 Batch node. The worker reported .NET 10.0.16 (x64), initialized in-process refresh, checked its health, and wrote and read back three heartbeats over SMB. A separate client downloaded the final heartbeat through FileREST and confirmed it matched the worker's task, logon session, and iteration. These runs did not span a ticket renewal at expiry or cover Server 2019 or 2025.
 

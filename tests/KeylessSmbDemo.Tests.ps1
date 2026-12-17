@@ -1,4 +1,43 @@
 # Windows, Pester 5+. No Azure accounts, keys or network connections are used.
+Describe 'Task-local SMB drive mapping' {
+    BeforeAll {
+        $helper = Join-Path $PSScriptRoot '..\scripts\Connect-BatchSmbShare.ps1'
+        $client = Join-Path $TestDrive 'fake-client.ps1'
+        Set-Content -LiteralPath $client -Value '$global:LASTEXITCODE = 0'
+        function net.exe {
+            if (($args -join ' ') -ne 'use S: \\filesdemo.file.core.windows.net\hpcshare /persistent:no') {
+                throw "Unexpected net.exe arguments: $args"
+            }
+            $global:LASTEXITCODE = $mapExitCode
+        }
+    }
+
+    BeforeEach {
+        $mapExitCode = 0
+        Mock Join-Path { $client } -ParameterFilter { $ChildPath -eq 'AzFilesSmbMIClient.exe' }
+        Mock Get-SmbMapping { [pscustomobject]@{ LocalPath = 'T:' } }
+        Mock Remove-SmbMapping { throw 'Unexpected removal of an SMB mapping' }
+        $params = @{ StorageAccountName = 'filesdemo'; ClientDir = $TestDrive; DriveLetter = 's'; SkipUncProbe = $true }
+    }
+
+    It 'maps an unused letter without disconnecting any drive' {
+        (& $helper @params).DriveRoot | Should -Be 'S:\'
+        Should -Invoke Remove-SmbMapping -Times 0 -Exactly
+    }
+
+    It 'replaces a mapping only for the requested letter' {
+        Mock Get-SmbMapping { @([pscustomobject]@{ LocalPath = 'S:' }, [pscustomobject]@{ LocalPath = 'T:' }) }
+        Mock Remove-SmbMapping {} -ParameterFilter { $LocalPath -eq 'S:' -and $Force -and $UpdateProfile }
+        (& $helper @params).DriveRoot | Should -Be 'S:\'
+        Should -Invoke Remove-SmbMapping -Times 1 -Exactly -ParameterFilter { $LocalPath -eq 'S:' }
+    }
+
+    It 'does not return a drive root when the mapping fails' {
+        $mapExitCode = 2
+        { & $helper @params } | Should -Throw "*Failed to map 'S:'*"
+    }
+}
+
 Describe 'Windows Batch demo contract' {
     BeforeAll {
         $scripts = Join-Path $PSScriptRoot '..\scripts'
